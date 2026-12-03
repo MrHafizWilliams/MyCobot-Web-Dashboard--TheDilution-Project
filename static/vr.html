@@ -1,0 +1,135 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+  <title>The Dilution • Meta Quest 3 VR Cleanroom Inspection</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body {
+      width: 100%; height: 100%; overflow: hidden;
+      background: #070d18; color: #f8fafc;
+      font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+      user-select: none;
+    }
+    #vr-canvas-wrap { position: fixed; inset: 0; }
+    canvas { display: block; width: 100%; height: 100%; }
+
+    .vr-hud-top {
+      position: fixed; top: 14px; left: 14px; right: 14px;
+      display: flex; justify-content: space-between; align-items: flex-start;
+      gap: 10px; pointer-events: none; z-index: 10; flex-wrap: wrap;
+    }
+    .vr-card {
+      pointer-events: auto;
+      background: rgba(10, 18, 30, 0.84);
+      border: 1px solid rgba(56, 189, 248, 0.35);
+      border-radius: 12px;
+      padding: 10px 14px;
+      backdrop-filter: blur(8px);
+      display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+      box-shadow: 0 8px 28px rgba(0, 0, 0, 0.45);
+    }
+    .vr-title { font-size: 0.92rem; font-weight: 800; color: #f8fafc; letter-spacing: 0.01em; }
+    .vr-sub { font-size: 0.72rem; color: #94a3b8; }
+    .vr-pill {
+      font-size: 0.72rem; font-weight: 700;
+      padding: 4px 10px; border-radius: 999px;
+      background: rgba(20, 184, 166, 0.18);
+      border: 1px solid rgba(20, 184, 166, 0.5);
+      color: #2dd4bf;
+    }
+    .vr-btn {
+      background: #132235; color: #e2e8f0;
+      border: 1px solid #29415e; border-radius: 8px;
+      padding: 7px 12px; font-size: 0.78rem; font-weight: 700;
+      cursor: pointer; text-decoration: none; display: inline-flex; align-items: center; gap: 6px;
+    }
+    .vr-btn:hover { border-color: #38bdf8; color: #fff; }
+    .vr-btn.active { background: #0d9488; border-color: #2dd4bf; color: #fff; }
+
+    .vr-bottom-bar {
+      position: fixed; bottom: 22px; left: 50%; transform: translateX(-50%);
+      display: flex; flex-direction: column; align-items: center; gap: 10px;
+      z-index: 10; width: min(94vw, 600px);
+    }
+    #btn-enter-vr {
+      background: linear-gradient(135deg, #0d9488, #0284c7);
+      color: #fff; border: 2px solid #5eead4;
+      border-radius: 14px; padding: 14px 30px;
+      font-size: 1.05rem; font-weight: 800; letter-spacing: 0.02em;
+      cursor: pointer; box-shadow: 0 0 28px rgba(20, 184, 166, 0.5);
+      transition: transform 0.15s ease, box-shadow 0.15s ease;
+    }
+    #btn-enter-vr:hover:not(:disabled) { transform: translateY(-2px); box-shadow: 0 0 36px rgba(56, 189, 248, 0.65); }
+    #btn-enter-vr:disabled { opacity: 0.55; cursor: not-allowed; }
+
+    .vr-hint-box {
+      background: rgba(10, 18, 30, 0.84);
+      border: 1px solid rgba(148, 163, 184, 0.25);
+      border-radius: 10px; padding: 8px 14px;
+      font-size: 0.76rem; color: #cbd5e1; text-align: center;
+      backdrop-filter: blur(6px);
+    }
+    .vr-warn-banner {
+      display: none;
+      background: rgba(180, 83, 9, 0.92);
+      border: 1px solid #fbbf24; border-radius: 10px;
+      padding: 10px 16px; color: #fffbeb; font-size: 0.82rem; font-weight: 600;
+      text-align: center;
+    }
+    .vr-warn-banner a { color: #fef08a; font-weight: 800; }
+
+    #vr-loading {
+      position: fixed; inset: 0; background: rgba(7, 13, 24, 0.94);
+      display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 12px;
+      z-index: 20;
+    }
+    .spinner {
+      width: 44px; height: 44px; border-radius: 50%;
+      border: 4px solid rgba(56, 189, 248, 0.2); border-top-color: #14b8a6;
+      animation: spin 0.9s linear infinite;
+    }
+    @keyframes spin { to { transform: rotate(360deg); } }
+  </style>
+</head>
+<body>
+  <div id="vr-canvas-wrap"></div>
+
+  <div id="vr-loading">
+    <div class="spinner"></div>
+    <div style="font-size:1rem; font-weight:800;">Loading The Dilution ISO-5 Cleanroom &amp; myCobot 280 Pi…</div>
+    <div id="vr-load-status" style="font-size:0.78rem; color:#94a3b8;">Preparing 3D meshes &amp; WebXR runtime</div>
+  </div>
+
+  <div class="vr-hud-top">
+    <div class="vr-card">
+      <div>
+        <div class="vr-title">🥽 The Dilution • Meta Quest 3 VR Lab</div>
+        <div class="vr-sub">ISO Class 5 Pharmaceutical Cleanroom • Official myCobot 280 Pi</div>
+      </div>
+      <span class="vr-pill" id="scale-badge">1:1 Real Lab Scale</span>
+    </div>
+
+    <div class="vr-card">
+      <button class="vr-btn active" id="btn-auto-dilution" title="Start / Pause Autonomous Dilution Compounding (Space / Quest Grip)">▶ Auto Dilution: ON</button>
+      <button class="vr-btn" id="btn-toggle-scale" title="Toggle 1:1 Lab Scale vs 2.4x Walkthrough (Key V / Quest A)">🔍 Scale: 1:1 ↔ 2.4×</button>
+      <button class="vr-btn" id="btn-live-sync" title="Mirror live physical robot from Dashboard">📡 Live Sync: OFF</button>
+      <button class="vr-btn" id="btn-tower-cycle" title="Cycle upright Tower Light">🚦 Tower: Auto</button>
+      <button class="vr-btn" id="btn-reset-pos" title="Reset view in front of machine (Key R / Quest B)">↺ Reset</button>
+      <a class="vr-btn" href="/">← Dashboard</a>
+    </div>
+  </div>
+
+  <div class="vr-bottom-bar">
+    <div class="vr-warn-banner" id="https-warn"></div>
+    <button id="btn-enter-vr">🥽 ENTER VR (META QUEST 3)</button>
+    <div class="vr-hint-box" id="vr-hint-text">
+      <strong>Quest 3 Controls:</strong> Left Stick = Walk &amp; Lean Inside • Right Stick = Turn / Height • <strong>Grip</strong> = Pause/Play Auto Dilution • <strong>A/X</strong> = 1:1 ↔ 2.4× Scale • <strong>B/Y</strong> = Reset • <strong>Trigger</strong> = Click E-Stop / Tray<br>
+      <span style="color:#94a3b8;">Desktop Preview: Drag = Orbit • Scroll = Zoom • Space = Auto Dilution • V = Scale • R = Reset</span>
+    </div>
+  </div>
+
+  <script type="module" src="/vr-app.js"></script>
+</body>
+</html>

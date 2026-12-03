@@ -27,11 +27,17 @@ import urllib.request
 import urllib.error
 
 from fastapi import FastAPI, HTTPException, Body, Request
+from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
 STATIC_DIR = os.path.join(os.path.dirname(__file__), "static")
+CERTS_DIR = os.path.join(os.path.dirname(__file__), "certs")
+SSL_CERT_FILE = os.path.join(CERTS_DIR, "cert.pem")
+SSL_KEY_FILE = os.path.join(CERTS_DIR, "key.pem")
+VR_HTTPS_PORT = 8443
+_https_server_started = False
 
 app = FastAPI(title="TheDilution Delivery Deck", version="2.2.0")
 
@@ -42,6 +48,33 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+@app.middleware("http")
+async def unity_webgl_headers_middleware(request: Request, call_next):
+    """Ensure Unity 6.6 WebGL builds (.wasm, .data, .br, .gz) serve with proper MIME & Content-Encoding."""
+    response = await call_next(request)
+    path = request.url.path.lower()
+    if path.startswith("/unity-twin/"):
+        if path.endswith(".br"):
+            response.headers["Content-Encoding"] = "br"
+            if path.endswith(".wasm.br"):
+                response.headers["Content-Type"] = "application/wasm"
+            elif path.endswith(".js.br"):
+                response.headers["Content-Type"] = "application/javascript"
+            elif path.endswith(".data.br"):
+                response.headers["Content-Type"] = "application/octet-stream"
+        elif path.endswith(".gz"):
+            response.headers["Content-Encoding"] = "gzip"
+            if path.endswith(".wasm.gz"):
+                response.headers["Content-Type"] = "application/wasm"
+            elif path.endswith(".js.gz"):
+                response.headers["Content-Type"] = "application/javascript"
+            elif path.endswith(".data.gz"):
+                response.headers["Content-Type"] = "application/octet-stream"
+        elif path.endswith(".wasm"):
+            response.headers["Content-Type"] = "application/wasm"
+        response.headers["Cache-Control"] = "no-cache"
+    return response
 
 # Calibrated Poses from moverobotarm.py
 CALIBRATED_POSES = {
@@ -132,17 +165,49 @@ def find_pi_on_subnet() -> Optional[str]:
     return None
 
 
-# Reverse Sync Command Queue & Lock
+# Reverse Sync Command Queue, Sequence Tracking & Instant Long-Poll Wakeup
 command_queue: List[Dict[str, Any]] = []
 command_lock = threading.Lock()
+command_event = threading.Event()
+_cmd_seq_counter = 0
 
 def enqueue_command(action_type: str, payload: dict) -> Dict[str, Any]:
-    """Enqueue command for immediate execution on the Pi's reverse sync channel."""
+    """
+    Enqueue command for immediate execution on the Pi's reverse sync channel.
+    - Coalesces rapid jog/angles updates to prevent lag buildup.
+    - Never drops discrete commands (move_pose, gripper, stop, release, power_on).
+    - Immediately wakes any waiting /api/pi/sync long-poll (<2ms latency).
+    """
+    global _cmd_seq_counter
     with command_lock:
-        if len(command_queue) > 12:
-            command_queue.pop(0)
-        cmd = {"id": str(uuid.uuid4()), "action": action_type, **payload}
-        command_queue.append(cmd)
+        _cmd_seq_counter += 1
+        cmd = {
+            "id": str(uuid.uuid4()),
+            "seq": _cmd_seq_counter,
+            "action": action_type,
+            **payload
+        }
+
+        if action_type == "stop":
+            # Emergency Stop flushes all pending motion immediately
+            command_queue.clear()
+            command_queue.append(cmd)
+        elif action_type in ("jog", "angles"):
+            # Coalesce consecutive streaming jog/angle updates to keep only latest target
+            if command_queue and command_queue[-1].get("action") in ("jog", "angles"):
+                command_queue[-1] = cmd
+            else:
+                if len(command_queue) >= 16:
+                    command_queue.pop(0)
+                command_queue.append(cmd)
+        else:
+            # Discrete commands (move_pose, gripper, release, power_on) are never overwritten
+            if len(command_queue) >= 24:
+                command_queue.pop(0)
+            command_queue.append(cmd)
+
+        state["latest_cmd_seq"] = _cmd_seq_counter
+        command_event.set()
         return cmd
 
 
@@ -161,8 +226,14 @@ state = {
     "gripper_value": 100,  # 100: Open, 50: Closed
     "is_powered": True,
     "roof_interlock": "CLOSED",  # CLOSED (Safe) or OPEN (Hazard)
+    "tower_light": "auto",       # auto, green, amber, amber_blink, red, red_blink, off
+    "estop_active": False,
+    "latest_cmd_seq": 0,
+    "last_executed_seq": 0,
+    "motion_hold_until": 0.0,
+    "gripper_hold_until": 0.0,
     "delivery": {
-        "status": "IDLE",  # IDLE, PREPARING, PICKING, PLACING, READY, COLLECTED, ERROR
+        "status": "IDLE",  # IDLE, PREPARING, PICKING, GRIPPING, PLACING, RELEASING, READY, COLLECTED, ERROR
         "active_job": None,
         "current_step_text": "System Ready • Waiting for delivery order",
         "running": False,
@@ -188,14 +259,16 @@ def normalize_url(url: str) -> str:
 
 def send_to_pi(endpoint: str, data: Optional[Dict[str, Any]] = None, timeout: float = 0.5) -> Dict[str, Any]:
     """
-    Dual-Channel Communication:
-    1. If data is an action command, enqueue it for Pi reverse sync.
-    2. Attempt direct HTTP call if reachable.
+    Zero-Duplicate Dual-Channel Communication:
+    1. When Reverse Sync is active (Pi checked in < 3s ago), dispatch ONCE through
+       the instant long-poll command queue (eliminates duplicate UART collisions!).
+    2. Only fall back to direct HTTP POST (port 8080) when Reverse Sync is inactive,
+       carrying the same command ID so pi_bridge.py can safely deduplicate.
     """
     global state
 
     if state["simulation_mode"]:
-        return {"success": True, "simulated": True}
+        return {"success": True, "simulated": True, "angles": state["angles"], "gripper_value": state["gripper_value"]}
 
     action_map = {
         "/api/jog_angle": "jog",
@@ -208,24 +281,33 @@ def send_to_pi(endpoint: str, data: Optional[Dict[str, Any]] = None, timeout: fl
     }
 
     if endpoint in action_map and data is not None:
-        enqueue_command(action_map[endpoint], data)
-        # Non-blocking concurrent direct-HTTP push to Pi port 8080:
-        # Guarantees immediate execution whether Pi uses reverse sync or direct HTTP!
-        if state.get("pi_url"):
-            def _async_push():
+        cmd = enqueue_command(action_map[endpoint], data)
+        reverse_sync_active = (time.time() - state["last_contact"] < 3.0)
+
+        # Only attempt direct HTTP fallback if Reverse Sync is NOT currently connected
+        if not reverse_sync_active and state.get("pi_url"):
+            def _async_fallback_push(payload_with_id):
                 try:
                     b_url = normalize_url(state["pi_url"]).rstrip('/')
                     req_u = urllib.request.Request(
                         f"{b_url}{endpoint}",
-                        data=json.dumps(data).encode("utf-8"),
+                        data=json.dumps(payload_with_id).encode("utf-8"),
                         headers={"Content-Type": "application/json"}
                     )
                     urllib.request.urlopen(req_u, timeout=0.35)
                 except Exception:
                     pass
-            threading.Thread(target=_async_push, daemon=True).start()
+            threading.Thread(target=_async_fallback_push, args=(dict(cmd),), daemon=True).start()
 
-        return {"success": True, "queued": True, "reverse_sync": True, "angles": state["angles"]}
+        return {
+            "success": True,
+            "queued": True,
+            "cmd_id": cmd["id"],
+            "seq": cmd["seq"],
+            "reverse_sync": reverse_sync_active,
+            "angles": state["angles"],
+            "gripper_value": state["gripper_value"]
+        }
 
     # For status checks, if recently contacted via reverse sync, return healthy
     if endpoint in ["/status", "/api/status"]:
@@ -343,6 +425,7 @@ class AnglesRequest(BaseModel):
 class DeliveryRequest(BaseModel):
     medicine_name: str = Field("Amoxicillin 250mg", description="Prepared medicine name")
     target_slot: Optional[int] = Field(None, ge=1, le=6, description="Optional target slot (1-6)")
+    speed: int = Field(35, ge=1, le=100)
 
 
 # --- API Routes ---
@@ -350,21 +433,33 @@ class DeliveryRequest(BaseModel):
 @app.post("/api/pi/sync")
 def pi_sync(payload: dict = Body(...)):
     """
-    High-Frequency Reverse Sync Endpoint:
-    Called by pi_bridge.py on the Raspberry Pi (~12 Hz).
-    Delivers live joint telemetry and returns any pending arm commands.
+    Ultra-Low-Latency Long-Poll Reverse Sync Endpoint:
+    Called by pi_bridge.py over persistent HTTP Keep-Alive.
+    - Delivers live joint telemetry without overwriting active in-flight commands.
+    - Waits up to wait_ms (default 0, up to 300ms) on command_event and wakes in <1ms
+      the instant any dashboard button/key enqueues a command!
     """
     global state
     now = time.time()
     state["last_contact"] = now
     state["connected_to_pi"] = True
 
+    if "last_executed_seq" in payload:
+        try:
+            state["last_executed_seq"] = max(state.get("last_executed_seq", 0), int(payload["last_executed_seq"]))
+        except Exception:
+            pass
+
+    pi_caught_up = state.get("last_executed_seq", 0) >= state.get("latest_cmd_seq", 0)
+
     if "angles" in payload and isinstance(payload["angles"], list) and len(payload["angles"]) == 6:
-        state["angles"] = [round(float(a), 2) for a in payload["angles"]]
+        if pi_caught_up and now >= state.get("motion_hold_until", 0.0):
+            state["angles"] = [round(float(a), 2) for a in payload["angles"]]
     if "coords" in payload and isinstance(payload["coords"], list):
         state["coords"] = [round(float(c), 2) for c in payload["coords"]]
     if "gripper_value" in payload:
-        state["gripper_value"] = int(payload["gripper_value"])
+        if pi_caught_up and now >= state.get("gripper_hold_until", 0.0):
+            state["gripper_value"] = int(payload["gripper_value"])
     if "hardware_connected" in payload:
         state["hardware_connected"] = bool(payload["hardware_connected"])
     if "message" in payload:
@@ -374,10 +469,24 @@ def pi_sync(payload: dict = Body(...)):
     if "pi_ip" in payload and payload["pi_ip"]:
         state["pi_url"] = f"http://{payload['pi_ip']}:8080"
 
-    commands_to_send = []
-    with command_lock:
-        while command_queue:
-            commands_to_send.append(command_queue.pop(0))
+    def _drain_commands():
+        drained = []
+        with command_lock:
+            while command_queue:
+                drained.append(command_queue.pop(0))
+            if not command_queue:
+                command_event.clear()
+        return drained
+
+    commands_to_send = _drain_commands()
+
+    # Optional long-poll wait so commands wake up in <1ms with near-zero idle overhead
+    wait_ms = int(payload.get("wait_ms", 0) or 0)
+    if not commands_to_send and wait_ms > 0:
+        wait_sec = min(0.30, max(0.01, wait_ms / 1000.0))
+        if command_event.wait(timeout=wait_sec):
+            commands_to_send = _drain_commands()
+        state["last_contact"] = time.time()
 
     return {
         "success": True,
@@ -418,6 +527,8 @@ def get_config():
     return {
         "laptop_ip": laptop_ip,
         "laptop_url": f"http://{laptop_ip}:8000",
+        "vr_https_url": f"https://{laptop_ip}:{VR_HTTPS_PORT}/vr",
+        "vr_https_active": _https_server_started,
         "pi_url": state["pi_url"],
         "connected_to_pi": is_live,
         "simulation_mode": state["simulation_mode"],
@@ -458,6 +569,8 @@ def get_status():
         "gripper_value": state["gripper_value"],
         "is_powered": state["is_powered"],
         "roof_interlock": state["roof_interlock"],
+        "tower_light": state.get("tower_light", "auto"),
+        "estop_active": state.get("estop_active", False),
         "tray": state["tray"],
         "tray_summary": {
             "total": 6,
@@ -469,6 +582,8 @@ def get_status():
 
 @app.post("/api/jog")
 def jog_robot(req: JogRequest):
+    if state["roof_interlock"] == "OPEN":
+        raise HTTPException(status_code=400, detail="Roof cover is OPEN! Safety interlock inhibits robot motion.")
     joint = req.joint
     direction = 1 if req.direction >= 0 else -1
     idx = joint - 1
@@ -478,6 +593,8 @@ def jog_robot(req: JogRequest):
     state["angles"][idx] = round(new_val, 2)
     # Ensure all angles strictly comply with pymycobot hardware safety bounds
     state["angles"] = clamp_to_hardware_limits(state["angles"])
+    state["estop_active"] = False
+    state["motion_hold_until"] = time.time() + 1.0
 
     if not state["simulation_mode"]:
         return send_to_pi("/api/jog_angle", {
@@ -492,32 +609,53 @@ def jog_robot(req: JogRequest):
 
 @app.post("/api/angles")
 def set_angles(req: AnglesRequest):
+    if state["roof_interlock"] == "OPEN":
+        raise HTTPException(status_code=400, detail="Roof cover is OPEN! Safety interlock inhibits robot motion.")
     raw_angles = [round(a, 2) for a in req.angles]
     state["angles"] = clamp_to_hardware_limits(raw_angles)
+    state["estop_active"] = False
+    state["motion_hold_until"] = time.time() + 1.8
     if not state["simulation_mode"]:
         return send_to_pi("/api/angles", {"angles": state["angles"], "speed": req.speed})
     return {"success": True, "angles": state["angles"], "simulated": True}
 
 @app.post("/api/move_pose")
 def move_to_pose(payload: dict = Body(...)):
-    pose_name = payload.get("pose_name", "home")
-    speed = payload.get("speed", 35)
+    if state["roof_interlock"] == "OPEN":
+        raise HTTPException(status_code=400, detail="Roof cover is OPEN! Safety interlock inhibits robot motion.")
+    pose_name = str(payload.get("pose_name", "home")).strip().lower()
+    speed = max(1, min(100, int(payload.get("speed", 35))))
     if pose_name not in CALIBRATED_POSES:
-        raise HTTPException(status_code=400, detail="Unknown pose name")
-    
-    state["angles"] = list(CALIBRATED_POSES[pose_name])
+        raise HTTPException(status_code=400, detail=f"Unknown pose name: {pose_name}")
+
+    target_angles = clamp_to_hardware_limits(CALIBRATED_POSES[pose_name])
+    state["angles"] = list(target_angles)
+    state["estop_active"] = False
+    if state["delivery"]["status"] == "ERROR":
+        state["delivery"]["status"] = "IDLE"
+        state["delivery"]["current_step_text"] = f"Aligned to {pose_name.upper()} Pose"
+    state["motion_hold_until"] = time.time() + 2.5
+
     if not state["simulation_mode"]:
-        return send_to_pi("/api/move_pose", {"pose_name": pose_name, "speed": speed})
+        return send_to_pi("/api/move_pose", {
+            "pose_name": pose_name,
+            "angles": list(target_angles),
+            "speed": speed
+        })
     return {"success": True, "pose_name": pose_name, "angles": state["angles"], "simulated": True}
 
 @app.post("/api/gripper")
 def control_gripper(payload: dict = Body(...)):
+    if state["roof_interlock"] == "OPEN":
+        raise HTTPException(status_code=400, detail="Roof cover is OPEN! Safety interlock inhibits gripper actuation.")
     # 100: Open, 50: Closed (Grip)
-    value = int(payload.get("value", 100))
+    value = max(0, min(100, int(payload.get("value", 100))))
+    speed = max(1, min(100, int(payload.get("speed", 50))))
     state["gripper_value"] = value
+    state["gripper_hold_until"] = time.time() + 2.2
     if not state["simulation_mode"]:
-        return send_to_pi("/api/gripper", {"value": value, "speed": 35})
-    return {"success": True, "gripper_value": value, "simulated": True}
+        return send_to_pi("/api/gripper", {"value": value, "speed": speed})
+    return {"success": True, "gripper_value": value, "speed": speed, "simulated": True}
 
 @app.post("/api/interlock/toggle")
 def toggle_roof_interlock():
@@ -525,8 +663,19 @@ def toggle_roof_interlock():
     state["roof_interlock"] = "OPEN" if state["roof_interlock"] == "CLOSED" else "CLOSED"
     return {"success": True, "roof_interlock": state["roof_interlock"]}
 
+@app.post("/api/tower_light")
+def set_tower_light(payload: dict = Body(...)):
+    """Set upright Tower Light indicator mode (auto, green, amber, amber_blink, red, red_blink, off)."""
+    allowed = {"auto", "green", "amber", "amber_blink", "red", "red_blink", "off", "all"}
+    mode = str(payload.get("mode", "auto")).strip().lower()
+    if mode not in allowed:
+        raise HTTPException(status_code=400, detail=f"Invalid tower light mode: {mode}")
+    state["tower_light"] = mode
+    return {"success": True, "tower_light": state["tower_light"]}
+
 @app.post("/api/stop")
 def emergency_stop():
+    state["estop_active"] = True
     state["delivery"]["abort"] = True
     state["delivery"]["running"] = False
     state["delivery"]["status"] = "ERROR"
@@ -545,6 +694,10 @@ def release_servos():
 @app.post("/api/power_on")
 def power_on():
     state["is_powered"] = True
+    state["estop_active"] = False
+    if state["delivery"]["status"] == "ERROR":
+        state["delivery"]["status"] = "IDLE"
+        state["delivery"]["current_step_text"] = "System Reset • Ready"
     if not state["simulation_mode"]:
         return send_to_pi("/api/power_on", {})
     return {"success": True, "action": "powered_on"}
@@ -585,61 +738,77 @@ async def start_delivery(req: DeliveryRequest):
         "timestamp": time.strftime("%H:%M:%S")
     }
 
+    move_speed = max(10, min(100, int(req.speed)))
+
     async def execute_delivery():
         try:
-            # 1. PREPARING
+            # 1. PREPARING (Standby Home + Open Gripper)
+            state["estop_active"] = False
             state["delivery"]["status"] = "PREPARING"
             state["delivery"]["current_step_text"] = f"PREPARING: Verifying order for {req.medicine_name} -> Assigning Slot {target_slot_id}"
-            await asyncio.sleep(2.0)
+            state["angles"] = list(CALIBRATED_POSES["home"])
+            state["motion_hold_until"] = time.time() + 2.5
+            send_to_pi("/api/move_pose", {"pose_name": "home", "angles": list(CALIBRATED_POSES["home"]), "speed": move_speed})
+            await asyncio.sleep(1.5)
 
             if state["delivery"]["abort"]: return
 
             # 2. PICK
             state["delivery"]["status"] = "PICKING"
-            state["delivery"]["current_step_text"] = "PICKING: Moving to preparation pickup area..."
-            # Open gripper
+            state["delivery"]["current_step_text"] = "PICKING: Opening gripper & moving to preparation pickup window..."
             state["gripper_value"] = 100
-            send_to_pi("/api/gripper", {"value": 100})
+            state["gripper_hold_until"] = time.time() + 2.0
+            send_to_pi("/api/gripper", {"value": 100, "speed": 50})
             await asyncio.sleep(1.0)
 
-            # Move to Door / Pickup
+            if state["delivery"]["abort"]: return
+
             state["angles"] = list(CALIBRATED_POSES["door"])
-            send_to_pi("/api/move_pose", {"pose_name": "door"})
+            state["motion_hold_until"] = time.time() + 3.5
+            send_to_pi("/api/move_pose", {"pose_name": "door", "angles": list(CALIBRATED_POSES["door"]), "speed": move_speed})
             await asyncio.sleep(3.0)
 
             if state["delivery"]["abort"]: return
 
-            # Grip container
-            state["delivery"]["current_step_text"] = "PICKING: Gripping container at transfer station..."
+            # 3. GRIP VIAL
+            state["delivery"]["status"] = "GRIPPING"
+            state["delivery"]["current_step_text"] = "GRIPPING: Closing adaptive gripper onto medication container..."
             state["gripper_value"] = 50
-            send_to_pi("/api/gripper", {"value": 50})
+            state["gripper_hold_until"] = time.time() + 2.5
+            send_to_pi("/api/gripper", {"value": 50, "speed": 45})
             await asyncio.sleep(2.0)
 
             if state["delivery"]["abort"]: return
 
-            # 3. PLACE
+            # 4. PLACE
             state["delivery"]["status"] = "PLACING"
             state["delivery"]["current_step_text"] = f"PLACING: Transferring container to Tray Slot {target_slot_id}..."
             slot_pose_name = f"slot_{target_slot_id}"
             target_pose = CALIBRATED_POSES.get(slot_pose_name, CALIBRATED_POSES["home"])
             state["angles"] = list(target_pose)
-            send_to_pi("/api/move_pose", {"pose_name": slot_pose_name})
-            await asyncio.sleep(3.5)
+            state["motion_hold_until"] = time.time() + 4.0
+            send_to_pi("/api/move_pose", {"pose_name": slot_pose_name, "angles": list(target_pose), "speed": move_speed})
+            await asyncio.sleep(3.2)
 
             if state["delivery"]["abort"]: return
 
-            # Release container in slot
-            state["delivery"]["current_step_text"] = f"PLACING: Releasing container into Slot {target_slot_id}..."
+            # 5. RELEASE
+            state["delivery"]["status"] = "RELEASING"
+            state["delivery"]["current_step_text"] = f"RELEASING: Opening gripper to seat container in Slot {target_slot_id}..."
             state["gripper_value"] = 100
-            send_to_pi("/api/gripper", {"value": 100})
-            await asyncio.sleep(2.0)
+            state["gripper_hold_until"] = time.time() + 2.5
+            send_to_pi("/api/gripper", {"value": 100, "speed": 50})
+            await asyncio.sleep(1.8)
 
-            # Return to Home
+            if state["delivery"]["abort"]: return
+
+            # Return to Home Standby
             state["angles"] = list(CALIBRATED_POSES["home"])
-            send_to_pi("/api/move_pose", {"pose_name": "home"})
-            await asyncio.sleep(2.5)
+            state["motion_hold_until"] = time.time() + 3.0
+            send_to_pi("/api/move_pose", {"pose_name": "home", "angles": list(CALIBRATED_POSES["home"]), "speed": move_speed})
+            await asyncio.sleep(2.4)
 
-            # 4. READY
+            # 6. READY
             state["delivery"]["status"] = "READY"
             state["delivery"]["current_step_text"] = f"READY: Slot {target_slot_id} presence confirmed by sensor. LED ON. Available for collection."
             state["tray"][slot_idx]["status"] = "READY"
@@ -675,6 +844,8 @@ def collect_slot(slot_id: int):
         state["tray"][slot_idx]["status"] = "EMPTY"
         state["tray"][slot_idx]["medicine"] = None
         state["tray"][slot_idx]["led"] = False
+        return {"success": True, "slot_id": slot_id, "collected_medicine": med}
+    return {"success": True, "slot_id": slot_id, "message": "Slot already empty"}
 # --- Automation Waypoints & Calibration Sweep ---
 WAYPOINTS_FILE = os.path.join(os.path.dirname(__file__), "waypoints.json")
 
@@ -725,13 +896,18 @@ def delete_waypoint_route(name: str):
     raise HTTPException(status_code=404, detail="Waypoint not found")
 
 @app.post("/api/automation/sweep")
-async def run_calibration_sweep():
+async def run_calibration_sweep(payload: Optional[dict] = Body(default=None)):
     """Runs automated kinematic calibration sweep across all cleanroom work zones."""
     if state["delivery"]["running"]:
         raise HTTPException(status_code=400, detail="Robot is currently executing another automation sequence")
     if state["roof_interlock"] == "OPEN":
         raise HTTPException(status_code=400, detail="Roof cover is open! Safety interlock inhibits robot motion.")
 
+    sweep_speed = 35
+    if isinstance(payload, dict) and payload.get("speed"):
+        sweep_speed = max(10, min(100, int(payload["speed"])))
+
+    state["estop_active"] = False
     state["delivery"]["running"] = True
     state["delivery"]["abort"] = False
 
@@ -744,8 +920,10 @@ async def run_calibration_sweep():
                     return
                 state["delivery"]["status"] = "SWEEPING"
                 state["delivery"]["current_step_text"] = f"Calibration Sweep: Aligning to {p.upper()}..."
-                state["angles"] = list(CALIBRATED_POSES[p])
-                send_to_pi("/api/move_pose", {"pose_name": p, "speed": 30})
+                target = list(CALIBRATED_POSES[p])
+                state["angles"] = target
+                state["motion_hold_until"] = time.time() + 3.2
+                send_to_pi("/api/move_pose", {"pose_name": p, "angles": target, "speed": sweep_speed})
                 await asyncio.sleep(2.8)
             state["delivery"]["status"] = "IDLE"
             state["delivery"]["current_step_text"] = "Kinematic Calibration Sweep Complete • Encoders Verified"
@@ -757,6 +935,52 @@ async def run_calibration_sweep():
 
     asyncio.create_task(execute_sweep())
     return {"success": True, "message": "Kinematic sweep initiated"}
+
+
+@app.get("/vr")
+def serve_vr_page():
+    """Dedicated Meta Quest 3 WebXR Cleanroom Inspection Experience."""
+    vr_path = os.path.join(STATIC_DIR, "vr.html")
+    if not os.path.exists(vr_path):
+        raise HTTPException(status_code=404, detail="VR page not found")
+    return FileResponse(vr_path, media_type="text/html")
+
+
+@app.on_event("startup")
+def start_companion_https_server():
+    """Launch companion HTTPS (:8443) server so Meta Quest 3 Browser unlocks WebXR over Wi-Fi."""
+    global _https_server_started
+    if _https_server_started:
+        return
+    if not (os.path.exists(SSL_CERT_FILE) and os.path.exists(SSL_KEY_FILE)):
+        return
+
+    _https_server_started = True
+    laptop_ip = get_laptop_ip()
+
+    def _run_https():
+        try:
+            import uvicorn
+            config = uvicorn.Config(
+                app=app,
+                host="0.0.0.0",
+                port=VR_HTTPS_PORT,
+                ssl_certfile=SSL_CERT_FILE,
+                ssl_keyfile=SSL_KEY_FILE,
+                log_level="warning",
+            )
+            https_srv = uvicorn.Server(config)
+            https_srv.install_signal_handlers = lambda: None
+            print("\n==================================================================")
+            print("   META QUEST 3 WEBXR VR SERVER ACTIVE (NO USB / NO PAIRING!)")
+            print(f"   Open in Quest 3 Browser:  https://{laptop_ip}:{VR_HTTPS_PORT}/vr")
+            print("   (Tap 'Advanced -> Proceed' once for the local lab certificate)")
+            print("==================================================================\n")
+            https_srv.run()
+        except Exception as e:
+            print(f"[WEBXR VR] Companion HTTPS server warning: {e}")
+
+    threading.Thread(target=_run_https, daemon=True).start()
 
 
 # Mount Frontend

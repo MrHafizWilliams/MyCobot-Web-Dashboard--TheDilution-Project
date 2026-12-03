@@ -22,3 +22,8 @@ Desktop.ini
 # Logs & scratch
 *.log
 scratch/
+
+# Local self-signed TLS certificates / private keys
+certs/*.pem
+*.key
+

@@ -1,0 +1,11 @@
+{
+  "builtAt": "2026-12-03T02:41:22.0027270Z",
+  "unityVersion": "6000.6.11f1",
+  "loaderUrl": "/unity-twin/Build/unity-twin.loader.js",
+  "dataUrl": "/unity-twin/Build/unity-twin.data.unityweb",
+  "frameworkUrl": "/unity-twin/Build/unity-twin.framework.js.unityweb",
+  "codeUrl": "/unity-twin/Build/unity-twin.wasm.unityweb",
+  "productName": "TheDilutionTwin",
+  "companyName": "USM_CortexMaker",
+  "productVersion": "1.0.0"
+}

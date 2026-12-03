@@ -8,8 +8,6 @@
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@300;400;500;600;700;800&family=JetBrains+Mono:wght@400;500;700;800&display=swap" rel="stylesheet">
-  <!-- Three.js for Real-Time 3D Digital Twin -->
-  <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
 </head>
 <body>
   <div class="app-layout">
@@ -49,6 +47,11 @@
             <span id="status-label">Disconnected</span>
           </div>
         </div>
+
+        <!-- Meta Quest 3 Wireless WebXR VR Button -->
+        <button id="btn-open-quest-vr" class="btn-connect" style="background: rgba(20, 184, 166, 0.16); border-color: #14b8a6; color: var(--teal); font-weight: 800;" title="Open Meta Quest 3 Wireless VR Cleanroom (No USB Required)">
+          🥽 Quest 3 VR
+        </button>
 
         <!-- Emergency Stop (Hardware E-Stop Path) -->
         <button id="btn-estop" class="btn-estop" title="Emergency Stop (Esc)">
@@ -214,23 +217,24 @@
           </div>
 
           <!-- Gripper Actuator Controls -->
-          <div class="presets-bar" style="margin-top:10px;">
+          <div class="presets-bar" style="margin-top:10px; display:flex; align-items:center; flex-wrap:wrap; gap:8px;">
             <span style="font-size:0.75rem; font-weight:700; color:var(--text-dim);">Gripper Actuator:</span>
-            <button class="btn-preset active" id="btn-gripper-open">👐 Open Gripper (100)</button>
-            <button class="btn-preset" id="btn-quick-home" style="margin-right:8px; background:var(--primary); color:#fff;">🏠 Standby (Home)</button>
-            <button class="btn-preset" id="btn-gripper-close">✊ Grip Container (50)</button>
+            <button type="button" class="btn-preset active" id="btn-gripper-open" title="Open Adaptive Electric Gripper (Value 100)">👐 Open Gripper (100)</button>
+            <button type="button" class="btn-preset" id="btn-gripper-close" title="Close Adaptive Electric Gripper onto Container (Value 50)">✊ Grip Container (50)</button>
+            <button type="button" class="btn-preset" id="btn-quick-home" style="background:var(--primary); color:#fff;" title="Move arm to safe upright Standby Home pose">🏠 Standby (Home)</button>
+            <span class="badge-tag" id="gripper-state-badge" style="margin-left:auto; color:var(--teal); border-color:rgba(20,184,166,0.4);">OPEN (100)</span>
           </div>
         </div>
       </div>
 
-      <!-- Right Column: ENLARGED Real-Time 3D Digital Twin & Telemetry -->
+      <!-- Right Column: ENLARGED Real-Time 3D Digital Twin (Unity 6.6 WebGL Only) & Telemetry -->
       <div class="panel-column">
         <div class="card twin-card">
           <div class="card-header">
             <div class="card-header-left">
               <span class="dot-indicator"></span>
               <h3>Real-Time 3D Digital Twin</h3>
-              <span class="badge-tag">Kinematic Visualizer</span>
+              <span class="badge-tag">Unity 6.6 WebGL</span>
             </div>
 
             <!-- Camera Perspective Preset Toolbar -->
@@ -239,19 +243,55 @@
               <button class="btn-cam" data-cam="top" id="btn-cam-top" title="Top-down View">Top</button>
               <button class="btn-cam" data-cam="front" id="btn-cam-front" title="Front Elevation">Front</button>
               <button class="btn-cam" data-cam="side" id="btn-cam-side" title="Side Elevation">Side</button>
+              <button class="btn-cam" data-cam="robot" id="btn-cam-robot" title="Focus on myCobot 280 Pi">Robot</button>
+              <button class="btn-cam" data-cam="tray" id="btn-cam-tray" title="Focus on 6-Slot Smart Tray">Tray</button>
               <button class="btn-cam" id="btn-reset-cam" title="Reset View Angle">Reset</button>
             </div>
           </div>
 
-          <!-- ENLARGED Three.js Canvas Container (520px height) -->
-          <div class="twin-viewport-container large-twin">
-            <canvas id="twin-canvas"></canvas>
+          <!-- ENLARGED 3D Digital Twin Viewport (Unity 6.6 WebGL) -->
+          <div class="twin-viewport-container large-twin" id="twin-viewport-container">
+            <canvas id="unity-twin-canvas" class="unity-twin-canvas" tabindex="-1"></canvas>
+
+            <!-- Unity 6.6 WebGL Loading Overlay -->
+            <div class="unity-loading-overlay" id="unity-loading-overlay">
+              <div class="unity-loader-card">
+                <div class="unity-loader-title">Loading TheDilution Unity 6.6 Digital Twin…</div>
+                <div class="unity-progress-track">
+                  <div class="unity-progress-fill" id="unity-progress-fill"></div>
+                </div>
+                <div class="unity-loader-sub" id="unity-loader-sub">Initializing Unity 6.6 WebGL runtime (0%)</div>
+                <button type="button" class="btn-preset hidden" id="btn-retry-unity" style="align-self:flex-start; margin-top:4px; background:var(--teal); color:#0b1320; font-weight:700;">↻ Retry Unity 3D Load</button>
+              </div>
+            </div>
+
+            <!-- Unity 3D Status Pill (Top Left) -->
+            <div class="twin-engine-badge" id="unity-engine-badge">
+              <span class="dot"></span>
+              <span>Unity 6.6 3D</span>
+            </div>
+
             <div class="twin-overlay-info" id="twin-coords-text">Pose: X: 100mm Y: 0mm Z: 200mm</div>
             <div class="twin-overlay-angles" id="twin-angles-hud">J1: 0° J2: 0° J3: 0° J4: 0° J5: 0° J6: -129°</div>
           </div>
 
-          <div style="display:flex; justify-content:space-between; align-items:center; font-size:0.74rem; color:var(--text-dim); padding-top:4px;">
-            <span>🖱 Drag mouse to orbit • Scroll to zoom • Interactive 3D Cleanroom Canvas</span>
+          <!-- Upright Tower Light Controls Bar -->
+          <div class="tower-light-bar">
+            <div class="tower-bar-label">
+              <span class="tower-dot-indicator" id="tower-status-dot"></span>
+              <span>Tower Light:</span>
+            </div>
+            <div class="tower-btn-group">
+              <button class="btn-tower active" data-tower="auto" title="Automatic status signaling">Auto</button>
+              <button class="btn-tower btn-tower-green" data-tower="green" title="Solid Green (Ready)">Green</button>
+              <button class="btn-tower btn-tower-amber" data-tower="amber_blink" title="Blinking Amber (Running)">Amber</button>
+              <button class="btn-tower btn-tower-red" data-tower="red_blink" title="Blinking Red (Alarm / E-Stop)">Red</button>
+              <button class="btn-tower" data-tower="off" title="Turn Tower Light Off">Off</button>
+            </div>
+          </div>
+
+          <div style="display:flex; justify-content:space-between; align-items:center; font-size:0.74rem; color:var(--text-dim); padding-top:4px; gap:8px; flex-wrap:wrap;">
+            <span id="twin-viewport-hint">🖱 Drag to orbit • Right-drag to pan • Scroll to zoom • Click 3D E-Stop or Tray Slots</span>
             <label style="display:flex; align-items:center; gap:6px; cursor:pointer;">
               <input type="checkbox" id="sim-checkbox">
               <span>Offline Simulation Mode</span>
